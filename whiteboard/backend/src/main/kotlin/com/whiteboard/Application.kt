@@ -17,16 +17,24 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArraySet
+
+// -----------------------------------------------------------------------------
+// LOGGING
+// -----------------------------------------------------------------------------
+// A dedicated SLF4J logger. Ktor pulls in Logback (see logback.xml) as the
+// concrete implementation. Using a real logger (vs. println) gives us log
+// levels (info/warn/error), timestamps, and thread names for free — all of
+// which matter the moment you have more than one client connected and need
+// to untangle what happened in what order.
+private val logger = LoggerFactory.getLogger("WhiteboardServer")
 
 // -----------------------------------------------------------------------------
 // DATA MODEL
 // -----------------------------------------------------------------------------
 
-// @Serializable is a Kotlin annotation (from kotlinx.serialization) that generates
-// a compile-time serializer for this class — no runtime reflection needed.
-// Kotlin data classes auto-generate equals(), hashCode(), toString(), and copy().
 @Serializable
 data class DrawPoint(
     val x: Float,
@@ -36,10 +44,18 @@ data class DrawPoint(
     // nullable Int? — Kotlin's null-safety forces us to be explicit that this
     // field CAN be absent/null. Each client gets an id so we can assign colors.
     val clientId: Int? = null
-)
+) {
+    // A validation helper. Kotlin lets you attach plain functions directly to
+    // a data class body. We keep this cheap and synchronous — no I/O.
+    fun isValid(): Boolean {
+        val actionValid = action == "down" || action == "move" || action == "up"
+        // Reject NaN/Infinite floats — a malformed or malicious client could
+        // send these and corrupt every other client's canvas rendering.
+        val coordsValid = x.isFinite() && y.isFinite()
+        return actionValid && coordsValid
+    }
+}
 
-// The entry point. Ktor's "EngineMain" reads application.conf / env vars for
-// host/port, but here we hardcode it via embeddedServer for a self-contained demo.
 fun main() {
     embeddedServer(Netty, port = 8080, host = "0.0.0.0", module = Application::module)
         .start(wait = true) // wait = true blocks the main thread, keeping the server alive
@@ -48,24 +64,15 @@ fun main() {
 // A CopyOnWriteArraySet is a thread-safe Set implementation. Because many
 // coroutines (one per connected WebSocket client) can add/remove/iterate
 // concurrently, we need a collection that's safe under concurrent mutation.
-// (An alternative would be a regular MutableSet guarded by a Mutex — we use
-// both approaches below for illustration.)
 private val activeSessions = CopyOnWriteArraySet<ClientSession>()
 private val sessionMutex = Mutex() // protects clientId counter increments
 private var nextClientId = 0
 
-// Small wrapper class pairing a WebSocketSession with a unique id, so we can
-// tell clients apart (e.g., for assigning a draw color per user).
 data class ClientSession(val id: Int, val session: DefaultWebSocketServerSession)
 
 fun Application.module() {
-    // ---------------------------------------------------------------
-    // PLUGIN INSTALLATION — Ktor uses a DSL (Domain Specific Language)
-    // where install(Plugin) { config } wires middleware into the pipeline.
-    // ---------------------------------------------------------------
-
     install(WebSockets) {
-        pingPeriod = Duration.ofSeconds(15) // keep-alive pings prevent proxies from closing idle sockets
+        pingPeriod = Duration.ofSeconds(15) // keep-alive pings prevent proxies/NATs from closing idle sockets
         timeout = Duration.ofSeconds(15)
         maxFrameSize = Long.MAX_VALUE
         masking = false
@@ -80,13 +87,17 @@ fun Application.module() {
     }
 
     install(CORS) {
-        anyHost() // demo-only: in production, restrict to your Flutter web domain
+        anyHost() // local-dev only: fine because nothing here is deployed publicly
         allowHeader(io.ktor.http.HttpHeaders.ContentType)
     }
 
     install(StatusPages) {
         exception<Throwable> { call, cause ->
-            call.respondText("Server error: ${cause.message}", status = io.ktor.http.HttpStatusCode.InternalServerError)
+            logger.error("Unhandled exception on ${call.request.uri}", cause)
+            call.respondText(
+                "Server error: ${cause.message}",
+                status = io.ktor.http.HttpStatusCode.InternalServerError
+            )
         }
     }
 
@@ -97,67 +108,75 @@ fun Application.module() {
             call.respondText("Whiteboard backend is running. Connect to ws://<host>:8080/draw")
         }
 
-        // ---------------------------------------------------------------
-        // WEBSOCKET ROUTE: /draw
-        // ---------------------------------------------------------------
-        // `webSocket` is a Ktor extension function providing a coroutine-based
-        // DSL. Inside the block, `this` is a DefaultWebSocketServerSession —
-        // a suspending, bidirectional message stream.
+        // A lightweight liveness endpoint, separate from "/", so tooling
+        // (or you, manually) can check server health without depending on
+        // the human-readable message above ever staying the same.
+        get("/health") {
+            call.respondText("OK")
+        }
+
         webSocket("/draw") {
-            // Assign a unique id to this connection under a Mutex lock to avoid
-            // two coroutines racing on `nextClientId++` simultaneously.
             val myId = sessionMutex.withLock { nextClientId++ }
             val mySession = ClientSession(myId, this)
             activeSessions.add(mySession)
 
-            println("Client $myId connected. Total sessions: ${activeSessions.size}")
+            logger.info("Client $myId connected. Total sessions: ${activeSessions.size}")
 
             try {
-                // `incoming` is a ReceiveChannel<Frame>. consumeEach is a suspend
-                // function that loops until the channel closes (client disconnects)
-                // or an exception is thrown — it's Kotlin's coroutine equivalent
-                // of a Dart `await for (var frame in incoming)` loop.
                 incoming.consumeEach { frame ->
-                    // Frame is a sealed class: Text, Binary, Close, Ping, Pong.
-                    // `is` performs a smart cast — inside this branch, `frame`
-                    // is automatically treated as Frame.Text (no manual casting).
-                    if (frame is Frame.Text) {
-                        val rawJson = frame.readText()
+                    when (frame) {
+                        is Frame.Text -> {
+                            val rawJson = frame.readText()
 
-                        // Deserialize the incoming JSON into our typed data class.
-                        // runCatching wraps this in a Result so a malformed
-                        // payload from one client can't crash the whole server.
-                        val point = runCatching {
-                            json.decodeFromString<DrawPoint>(rawJson)
-                        }.getOrNull() ?: return@consumeEach // skip malformed frames
+                            val point = runCatching {
+                                json.decodeFromString<DrawPoint>(rawJson)
+                            }.getOrNull()
 
-                        // Stamp the point with the sender's id, then broadcast
-                        // to every OTHER connected client.
-                        val stamped = point.copy(clientId = myId) // copy() = data class immutable update
-                        val outgoing = json.encodeToString(stamped)
+                            // Reject anything that failed to parse OR failed
+                            // our semantic validation (bad action string,
+                            // non-finite coordinates). We log at WARN rather
+                            // than ERROR since a single bad frame from a
+                            // client isn't a server fault.
+                            if (point == null || !point.isValid()) {
+                                logger.warn("Client $myId sent invalid payload: $rawJson")
+                                return@consumeEach
+                            }
 
-                        // Iterate a thread-safe snapshot of sessions and push
-                        // the update to everyone except the sender.
-                        for (client in activeSessions) {
-                            if (client.id != myId) {
-                                // send() is a suspend function — Ktor's WebSocket
-                                // send calls must be sequential per-session, which
-                                // is naturally guaranteed here since we're on one
-                                // coroutine driving this loop.
-                                runCatching {
-                                    client.session.send(Frame.Text(outgoing))
+                            val stamped = point.copy(clientId = myId)
+                            val outgoing = json.encodeToString(stamped)
+
+                            for (client in activeSessions) {
+                                if (client.id != myId) {
+                                    runCatching {
+                                        client.session.send(Frame.Text(outgoing))
+                                    }.onFailure { err ->
+                                        // A send failure to one peer (e.g. it just
+                                        // disconnected) shouldn't stop broadcasting
+                                        // to everyone else in the loop.
+                                        logger.warn("Failed to deliver to client ${client.id}: ${err.message}")
+                                    }
                                 }
                             }
+                        }
+                        // Explicitly acknowledging a client-initiated close lets
+                        // us log a clean disconnect distinctly from a network
+                        // error — useful when debugging flaky connections.
+                        is Frame.Close -> {
+                            logger.info("Client $myId sent a close frame.")
+                        }
+                        else -> {
+                            // Ping/Pong/Binary frames are handled automatically
+                            // by the WebSockets plugin; nothing to do here.
                         }
                     }
                 }
             } catch (e: Exception) {
-                println("Client $myId error: ${e.localizedMessage}")
+                logger.warn("Client $myId connection ended with error: ${e.localizedMessage}")
             } finally {
                 // finally ALWAYS runs, whether the loop ended normally,
                 // via exception, or via client disconnect — critical for cleanup.
                 activeSessions.remove(mySession)
-                println("Client $myId disconnected. Total sessions: ${activeSessions.size}")
+                logger.info("Client $myId disconnected. Total sessions: ${activeSessions.size}")
             }
         }
     }

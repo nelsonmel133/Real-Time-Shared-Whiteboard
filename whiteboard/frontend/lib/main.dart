@@ -1,5 +1,5 @@
 // Dart entry point convention: every Flutter app starts here.
-import 'dart:async'; // for StreamSubscription
+import 'dart:async'; // for StreamSubscription, Timer
 import 'dart:convert'; // jsonEncode / jsonDecode
 
 import 'package:flutter/material.dart';
@@ -30,8 +30,6 @@ class WhiteboardApp extends StatelessWidget {
 // DATA MODEL
 // -----------------------------------------------------------------------------
 
-// A plain Dart class representing one point in a stroke. We keep it simple —
-// no code-gen packages (json_serializable) needed for this small shape.
 class DrawPoint {
   final double x;
   final double y;
@@ -45,11 +43,9 @@ class DrawPoint {
     this.clientId,
   });
 
-  // Factory constructors are Dart's idiomatic way to build an object from
-  // a different input shape (here, a decoded JSON Map).
   factory DrawPoint.fromJson(Map<String, dynamic> json) {
     return DrawPoint(
-      x: (json['x'] as num).toDouble(), // JSON numbers decode as num; cast explicitly
+      x: (json['x'] as num).toDouble(),
       y: (json['y'] as num).toDouble(),
       action: json['action'] as String,
       clientId: json['clientId'] as int?,
@@ -64,71 +60,132 @@ class DrawPoint {
       };
 }
 
-// A single continuous stroke: a list of offsets plus the color assigned
-// to whichever client drew it (so remote strokes look visually distinct).
 class Stroke {
   final List<Offset> points = [];
   final Color color;
   Stroke(this.color);
 }
 
+// Connection lifecycle states, surfaced directly in the UI so the person
+// always knows whether their strokes are actually reaching anyone.
+enum ConnectionStatus { connecting, connected, reconnecting, offline }
+
 // -----------------------------------------------------------------------------
 // STATE MANAGEMENT — ChangeNotifier (no third-party package needed)
 // -----------------------------------------------------------------------------
-// ChangeNotifier is part of Flutter's foundation library. It implements the
-// Observer pattern: widgets call `notifyListeners()` to trigger a rebuild in
-// any listening `AnimatedBuilder` / `ListenableBuilder`. This is the same
-// primitive that packages like Provider wrap — here we use it directly.
 class WhiteboardModel extends ChangeNotifier {
   // IMPORTANT: replace with your machine's LAN IP when testing on a real
   // device (e.g. ws://192.168.1.20:8080/draw). 10.0.2.2 is the Android
   // emulator's alias for the host machine's localhost.
   static const String _wsUrl = 'ws://10.0.2.2:8080/draw';
 
-  late final WebSocketChannel _channel;
+  // Reconnect backoff schedule: starts fast, caps out so we're not hammering
+  // a server that's genuinely down for a while.
+  static const List<Duration> _backoffSchedule = [
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+    Duration(seconds: 15), // cap — repeats from here on
+  ];
+
+  WebSocketChannel? _channel;
   StreamSubscription? _subscription;
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
 
-  // Local strokes (drawn by THIS user).
+  // Guards against calling notifyListeners()/setting state after this model
+  // has been disposed — a common source of "used after dispose" crashes when
+  // an async callback (like a reconnect timer) fires after the screen closes.
+  bool _disposed = false;
+
   final List<Stroke> myStrokes = [];
-  // Remote strokes keyed by clientId, so each remote user's line stays
-  // separate even if two people draw at the same time.
   final Map<int, List<Stroke>> remoteStrokesByClient = {};
-
   final Map<int, Color> _colorForClient = {};
-  bool isConnected = false;
+
+  ConnectionStatus status = ConnectionStatus.connecting;
 
   WhiteboardModel() {
     _connect();
   }
 
-  void _connect() {
-    // WebSocketChannel.connect() returns immediately; the actual TCP/WS
-    // handshake happens asynchronously under the hood.
-    _channel = WebSocketChannel.connect(Uri.parse(_wsUrl));
-    isConnected = true;
+  void _safeNotify() {
+    if (!_disposed) notifyListeners();
+  }
 
-    // `_channel.stream` is a Dart Stream<dynamic> — the async sequence of
-    // incoming WebSocket frames. We `listen` to react to each event,
-    // which is Dart's equivalent of Kotlin's Flow.collect {}.
-    _subscription = _channel.stream.listen(
+  void _connect() {
+    status = _reconnectAttempt == 0
+        ? ConnectionStatus.connecting
+        : ConnectionStatus.reconnecting;
+    _safeNotify();
+
+    try {
+      _channel = WebSocketChannel.connect(Uri.parse(_wsUrl));
+    } catch (e) {
+      // Uri.parse or connect() can throw synchronously on a malformed URL;
+      // treat that the same as an async connection failure.
+      _handleDisconnect();
+      return;
+    }
+
+    _subscription = _channel!.stream.listen(
       (event) {
+        // A message arrived, so the socket is unambiguously alive — reset
+        // backoff so a brief blip doesn't leave us waiting 15s next time.
+        _reconnectAttempt = 0;
+        if (status != ConnectionStatus.connected) {
+          status = ConnectionStatus.connected;
+          _safeNotify();
+        }
         final Map<String, dynamic> decoded = jsonDecode(event as String);
         final point = DrawPoint.fromJson(decoded);
         _handleRemotePoint(point);
       },
-      onError: (error) {
-        isConnected = false;
-        notifyListeners();
-      },
-      onDone: () {
-        isConnected = false;
-        notifyListeners();
-      },
+      onError: (_) => _handleDisconnect(),
+      onDone: () => _handleDisconnect(),
+      cancelOnError: true,
     );
+
+    // The stream won't emit anything until the first message arrives, so we
+    // optimistically mark ourselves connected once the handshake resolves.
+    // WebSocketChannel's `ready` future completes when the connection opens.
+    _channel!.ready.then((_) {
+      if (_disposed) return;
+      _reconnectAttempt = 0;
+      status = ConnectionStatus.connected;
+      _safeNotify();
+    }).catchError((_) {
+      _handleDisconnect();
+    });
+  }
+
+  void _handleDisconnect() {
+    if (_disposed) return;
+    _subscription?.cancel();
+    _subscription = null;
+
+    status = ConnectionStatus.reconnecting;
+    _safeNotify();
+
+    final delayIndex = _reconnectAttempt.clamp(0, _backoffSchedule.length - 1);
+    final delay = _backoffSchedule[delayIndex];
+    _reconnectAttempt++;
+
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(delay, () {
+      if (!_disposed) _connect();
+    });
+  }
+
+  // Lets the UI offer an immediate "Retry now" button instead of waiting
+  // out the backoff timer.
+  void retryNow() {
+    _reconnectTimer?.cancel();
+    _reconnectAttempt = 0;
+    _connect();
   }
 
   Color _colorFor(int clientId) {
-    // Deterministically assign each remote client a distinct color.
     return _colorForClient.putIfAbsent(
       clientId,
       () => Colors.primaries[clientId % Colors.primaries.length],
@@ -150,13 +207,11 @@ class WhiteboardModel extends ChangeNotifier {
         }
         break;
       case 'up':
-        // stroke finished; nothing extra to do, next 'down' starts a new one
         break;
     }
-    notifyListeners(); // triggers a repaint of the CustomPainter
+    _safeNotify();
   }
 
-  // Called locally when the user drags a finger/mouse across the canvas.
   void addLocalPoint(Offset offset, String action) {
     switch (action) {
       case 'down':
@@ -168,25 +223,35 @@ class WhiteboardModel extends ChangeNotifier {
         }
         break;
     }
-    notifyListeners();
+    _safeNotify();
 
-    // Immediately push this point to the server over the WebSocket sink.
-    final point = DrawPoint(x: offset.dx, y: offset.dy, action: action);
-    _channel.sink.add(jsonEncode(point.toJson()));
+    // Only attempt to send if we believe we're actually connected — avoids
+    // throwing on every single drag frame while offline, which would just
+    // spam the error log for no benefit (the point is already lost locally
+    // once drawn, since this demo doesn't queue/replay offline strokes).
+    if (status == ConnectionStatus.connected) {
+      final point = DrawPoint(x: offset.dx, y: offset.dy, action: action);
+      try {
+        _channel?.sink.add(jsonEncode(point.toJson()));
+      } catch (_) {
+        // Sink write failed — the onError/onDone listener will handle
+        // triggering reconnect; nothing further to do here.
+      }
+    }
   }
 
   void clearBoard() {
     myStrokes.clear();
     remoteStrokesByClient.clear();
-    notifyListeners();
+    _safeNotify();
   }
 
-  // dispose() is called when the model is destroyed — always cancel
-  // subscriptions and close sinks to avoid leaking the socket connection.
   @override
   void dispose() {
+    _disposed = true;
+    _reconnectTimer?.cancel();
     _subscription?.cancel();
-    _channel.sink.close();
+    _channel?.sink.close();
     super.dispose();
   }
 }
@@ -202,7 +267,6 @@ class WhiteboardPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Draw a white background so exported/rendered image has a solid base.
     canvas.drawRect(
       Rect.fromLTWH(0, 0, size.width, size.height),
       Paint()..color = Colors.white,
@@ -222,20 +286,15 @@ class WhiteboardPainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..style = PaintingStyle.stroke;
 
-      // Connect consecutive points with line segments to form a smooth stroke.
       for (int i = 0; i < stroke.points.length - 1; i++) {
         canvas.drawLine(stroke.points[i], stroke.points[i + 1], paint);
       }
-      // Draw a dot for single-point taps (down immediately followed by up).
       if (stroke.points.length == 1) {
         canvas.drawCircle(stroke.points.first, 2.0, paint..style = PaintingStyle.fill);
       }
     }
   }
 
-  // shouldRepaint is called every frame candidate; returning true keeps this
-  // simple demo always repainting when the model notifies listeners (which
-  // is already gated by ListenableBuilder, so this is safe/cheap enough here).
   @override
   bool shouldRepaint(covariant WhiteboardPainter oldDelegate) => true;
 }
@@ -251,8 +310,6 @@ class WhiteboardScreen extends StatefulWidget {
 }
 
 class _WhiteboardScreenState extends State<WhiteboardScreen> {
-  // The model lives in State so it survives rebuilds but is disposed
-  // correctly when the screen is removed from the widget tree.
   late final WhiteboardModel _model;
 
   @override
@@ -267,30 +324,61 @@ class _WhiteboardScreenState extends State<WhiteboardScreen> {
     super.dispose();
   }
 
+  String _statusLabel(ConnectionStatus s) {
+    switch (s) {
+      case ConnectionStatus.connected:
+        return 'Connected';
+      case ConnectionStatus.connecting:
+        return 'Connecting…';
+      case ConnectionStatus.reconnecting:
+        return 'Reconnecting…';
+      case ConnectionStatus.offline:
+        return 'Offline';
+    }
+  }
+
+  Color _statusColor(ConnectionStatus s) {
+    switch (s) {
+      case ConnectionStatus.connected:
+        return Colors.green;
+      case ConnectionStatus.connecting:
+      case ConnectionStatus.reconnecting:
+        return Colors.orange;
+      case ConnectionStatus.offline:
+        return Colors.red;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Shared Whiteboard'),
         actions: [
-          // ListenableBuilder rebuilds only this small widget when the
-          // model calls notifyListeners() — showing live connection status.
           ListenableBuilder(
             listenable: _model,
-            builder: (context, _) => Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.circle,
-                    size: 12,
-                    color: _model.isConnected ? Colors.green : Colors.red,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(_model.isConnected ? 'Connected' : 'Offline'),
-                ],
-              ),
-            ),
+            builder: (context, _) {
+              final isTroubled = _model.status == ConnectionStatus.reconnecting;
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
+                  children: [
+                    Icon(Icons.circle, size: 12, color: _statusColor(_model.status)),
+                    const SizedBox(width: 6),
+                    Text(_statusLabel(_model.status)),
+                    // Only show a manual retry button when we're actively
+                    // stuck reconnecting — no point showing it while already
+                    // connected or on the very first connect attempt.
+                    if (isTroubled)
+                      IconButton(
+                        icon: const Icon(Icons.refresh, size: 20),
+                        tooltip: 'Retry now',
+                        onPressed: _model.retryNow,
+                      ),
+                  ],
+                ),
+              );
+            },
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline),
@@ -299,13 +387,9 @@ class _WhiteboardScreenState extends State<WhiteboardScreen> {
           ),
         ],
       ),
-      // LayoutBuilder gives us responsive constraints so the canvas fills
-      // whatever space is available on phone, tablet, or desktop widths.
       body: LayoutBuilder(
         builder: (context, constraints) {
           return GestureDetector(
-            // onPanDown/Update/End cover the full drag lifecycle — mapped
-            // directly onto our "down"/"move"/"up" action strings.
             onPanDown: (details) {
               _model.addLocalPoint(details.localPosition, 'down');
             },
@@ -313,16 +397,11 @@ class _WhiteboardScreenState extends State<WhiteboardScreen> {
               _model.addLocalPoint(details.localPosition, 'move');
             },
             onPanEnd: (_) {
-              // Send a synthetic "up" using the last known point so the
-              // server (and other clients) know the stroke ended.
               final last = _model.myStrokes.isNotEmpty && _model.myStrokes.last.points.isNotEmpty
                   ? _model.myStrokes.last.points.last
                   : Offset.zero;
               _model.addLocalPoint(last, 'up');
             },
-            // ListenableBuilder here rebuilds ONLY the CustomPaint whenever
-            // the model changes — this is our lightweight state management,
-            // avoiding a full-screen setState() on every draw event.
             child: ListenableBuilder(
               listenable: _model,
               builder: (context, _) {
